@@ -12,6 +12,7 @@ import {
 	getPreviewAssetExtensionsRoot,
 	getWindowsFileUrlFromWslPath,
 	getWindowsOpenFileCommand,
+	injectMermaidSupport,
 	restoreOriginalImageSources,
 	rewriteImageSources,
 	rewriteWslAssetUrls,
@@ -285,5 +286,49 @@ suite('Extension Test Suite', function () {
 		const outputUri = getBesideMarkdownOutputUri(vscode.Uri.parse('untitled:Untitled-1'));
 
 		assert.strictEqual(outputUri, undefined);
+	});
+
+	test('Leaves documents without diagrams untouched by the Mermaid step', async () => {
+		const html = '<html><body><pre><code class="language-js">const a = 1;</code></pre></body></html>';
+
+		assert.strictEqual(await injectMermaidSupport(html, vscode.Uri.file('/docs/readme.md')), html);
+	});
+
+	test('Inlines a classic Mermaid renderer for exported diagrams', async () => {
+		const html = [
+			'<html>',
+			'<body>',
+			'<pre style="all: unset;"><div class="mermaid">graph TD;\n    A--&gt;B;</div></pre>',
+			'</body>',
+			'</html>',
+		].join('\n');
+
+		const injected = await injectMermaidSupport(html, vscode.Uri.file('/docs/readme.md'));
+
+		assert.notStrictEqual(injected, html);
+		// The built-in preview ships Mermaid as an ES module graph, which browsers refuse to load
+		// from file:// URLs, so the renderer has to be inlined as a classic script.
+		assert.ok(injected.includes('<script>'));
+		assert.ok(!injected.includes('type="module"'));
+		assert.ok(injected.includes('mermaid.initialize('));
+		assert.ok(injected.includes('mermaid.run('));
+		assert.ok(injected.includes('graph TD;'));
+		assert.ok(injected.lastIndexOf('mermaid.initialize(') < injected.lastIndexOf('</body>'));
+		assert.ok(injected.trimEnd().endsWith('</html>'));
+	});
+
+	test('Registers the cancel command exactly once per activation', async () => {
+		const extension = vscode.extensions.getExtension('jonlester.markdown-preview-export');
+		assert.ok(extension, 'expected the extension under test to be installed');
+
+		await extension.activate();
+
+		const commands = await vscode.commands.getCommands(true);
+		assert.ok(commands.includes('markdown.cancelPreviewExport'));
+
+		// Cancelling without an active export must stay a no-op instead of failing, and it must
+		// never re-register the command (which used to throw "command already exists").
+		await vscode.commands.executeCommand('markdown.cancelPreviewExport');
+		await vscode.commands.executeCommand('markdown.cancelPreviewExport');
 	});
 });

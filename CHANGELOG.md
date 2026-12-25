@@ -2,6 +2,12 @@
 
 All notable changes to the "markdown-preview-export" extension will be documented in this file.
 
+## [0.0.7]
+
+- Mermaid diagrams now render in exported HTML. The export inlines a self-contained classic Mermaid script (built from the same Mermaid version as the built-in preview) because browsers refuse to load the preview's ES module graph from a `file://` page. Diagrams follow the `markdown-mermaid` settings (`lightModeTheme`, `darkModeTheme`, `maxTextSize`) and fall back to the built-in `default`/`dark` theme when the webview-only `vscode` theme is configured.
+- `markdown.cancelPreviewExport` is registered once per activation instead of once per export, so exporting twice no longer fails with `command 'markdown.cancelPreviewExport' already exists`.
+- Starting a new export while another one is running now cancels the previous export and waits for it to finish before taking over the status bar, and every exit path (success, cancel, error) releases the shared state. `deactivate` also cancels a pending export.
+
 ## [0.0.6]
 
 - Save exports beside the Markdown source by default.

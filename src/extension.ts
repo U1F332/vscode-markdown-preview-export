@@ -22,6 +22,11 @@ const DEFAULT_OUTPUT_FILE_NAME = 'markdown-preview.html';
 const OPEN_IN_BROWSER_LABEL = 'Open in Browser';
 const REVEAL_IN_EXPLORER_LABEL = 'Reveal in Explorer';
 const COPY_PATH_LABEL = 'Copy Path';
+const EXTENSION_ID = 'jonlester.markdown-preview-export';
+const MERMAID_MEDIA_FOLDER = 'media';
+const MERMAID_SCRIPT_FILE = 'mermaid.min.js';
+const MERMAID_DEFAULT_MAX_TEXT_SIZE = 50000;
+const MERMAID_DIAGRAM_ATTRIBUTE = /class=["'][^"']*\bmermaid\b[^"']*["']/i;
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
 	'.apng': 'image/apng',
@@ -68,6 +73,12 @@ type MarkdownPreviewSettings = {
 	fontSize: number;
 	lineHeight: number;
 	styles: string[];
+};
+
+type MermaidSettings = {
+	lightTheme: string;
+	darkTheme: string;
+	maxTextSize: number;
 };
 
 // main helper object
@@ -318,7 +329,8 @@ async function renderPreviewDocument(
 		getEmbedLocalImagesConfiguration(document.uri),
 		token
 	);
-	return rewriteRemoteAssetUrls(htmlWithImages);
+	const rewrittenHtml = await rewriteRemoteAssetUrls(htmlWithImages);
+	return injectMermaidSupport(rewrittenHtml, document.uri);
 }
 
 async function tryRenderWithPreviewProvider(
@@ -395,7 +407,6 @@ function buildExportDocument(resourceUri: vscode.Uri, bodyHtml: string): string 
 </head>
 <body class="${escapeHtmlAttribute(bodyClasses.join(' '))}">
 	${bodyHtml}
-	${getMarkdownPreviewScriptTags().join('\n\t')}
 </body>
 </html>`;
 }
@@ -471,32 +482,139 @@ function getContributedMarkdownPreviewStyleUris(): vscode.Uri[] {
 	return styleUris;
 }
 
-function getContributedMarkdownPreviewScriptUris(): vscode.Uri[] {
-	const scriptUris: vscode.Uri[] = [];
-	for (const extension of vscode.extensions.all) {
-		const contributedScripts = extension.packageJSON?.contributes?.['markdown.previewScripts'];
-		if (!Array.isArray(contributedScripts)) {
-			continue;
-		}
-		const extensionUri = getWslMountedVscodeExtensionUri(extension.id) ?? extension.extensionUri;
-		for (const script of contributedScripts) {
-			if (typeof script !== 'string') {
-				continue;
-			}
-			try {
-				scriptUris.push(vscode.Uri.joinPath(extensionUri, script));
-			} catch (error) {
-				console.warn(`Unable to resolve markdown preview script ${script}`, error);
-			}
-		}
+/**
+ * The Mermaid renderer used by the built-in Markdown preview is an ES module graph that browsers
+ * refuse to load from a `file://` page, so the export bundles a self-contained classic script
+ * instead and inlines it whenever the document contains diagrams.
+ */
+export async function getMermaidScriptTag(
+	html: string,
+	resourceUri: vscode.Uri
+): Promise<string | undefined> {
+	if (!MERMAID_DIAGRAM_ATTRIBUTE.test(html)) {
+		return undefined;
 	}
-	return scriptUris;
+
+	const bundle = await getMermaidBundleSource();
+	if (bundle === undefined) {
+		return undefined;
+	}
+
+	return `<script>${bundle}</script>
+	${getMermaidBootstrapScript(resourceUri)}`;
 }
 
-function getMarkdownPreviewScriptTags(): string[] {
-	return getContributedMarkdownPreviewScriptUris().map((scriptUri) => {
-		return `<script src="${escapeHtmlAttribute(uriToBrowserUrl(scriptUri))}"></script>`;
-	});
+export async function injectMermaidSupport(
+	html: string,
+	resourceUri: vscode.Uri
+): Promise<string> {
+	const scriptTags = await getMermaidScriptTag(html, resourceUri);
+	if (scriptTags === undefined) {
+		return html;
+	}
+
+	const bodyEndIndex = html.toLowerCase().lastIndexOf('</body>');
+	if (bodyEndIndex < 0) {
+		return `${html}\n${scriptTags}`;
+	}
+	return `${html.slice(0, bodyEndIndex)}${scriptTags}\n${html.slice(bodyEndIndex)}`;
+}
+
+function getMermaidBootstrapScript(resourceUri: vscode.Uri): string {
+	const settings = getMermaidSettings(resourceUri);
+	const dark = isDarkColorTheme();
+	const theme = resolveMermaidTheme(dark ? settings.darkTheme : settings.lightTheme, dark);
+
+	return `<script>
+	(function () {
+		var diagrams = document.querySelectorAll('.mermaid');
+		if (!diagrams.length || typeof mermaid === 'undefined') {
+			return;
+		}
+		mermaid.initialize({
+			startOnLoad: false,
+			securityLevel: 'strict',
+			theme: ${JSON.stringify(theme)},
+			maxTextSize: ${JSON.stringify(settings.maxTextSize)}
+		});
+		mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).catch(function (error) {
+			console.error('Unable to render Mermaid diagram', error);
+		});
+	})();
+</script>`;
+}
+
+function getMermaidSettings(resourceUri: vscode.Uri): MermaidSettings {
+	const config = vscode.workspace.getConfiguration('markdown-mermaid', resourceUri);
+	return {
+		lightTheme: config.get<string>('lightModeTheme', 'vscode'),
+		darkTheme: config.get<string>('darkModeTheme', 'vscode'),
+		maxTextSize: config.get<number>('maxTextSize', MERMAID_DEFAULT_MAX_TEXT_SIZE),
+	};
+}
+
+/**
+ * The `vscode` theme relies on the `--vscode-*` variables of the preview webview, which are not
+ * available in an exported file, so it falls back to the closest built-in Mermaid theme.
+ */
+function resolveMermaidTheme(configuredTheme: string, dark: boolean): string {
+	if (!configuredTheme || configuredTheme === 'vscode') {
+		return dark ? 'dark' : 'default';
+	}
+	return configuredTheme;
+}
+
+function isDarkColorTheme(): boolean {
+	const kind = vscode.window.activeColorTheme.kind;
+	return kind === vscode.ColorThemeKind.Dark || kind === vscode.ColorThemeKind.HighContrast;
+}
+
+function getMermaidBundlePath(): string | undefined {
+	const root = getExtensionRootPath();
+	return root ? path.join(root, MERMAID_MEDIA_FOLDER, MERMAID_SCRIPT_FILE) : undefined;
+}
+
+/**
+ * Reading the bundle costs a few megabytes, so the text is cached for the lifetime of the
+ * extension host. The read is asynchronous (and shared between concurrent exports) because a
+ * synchronous multi-megabyte read freezes the whole extension host while the file is loaded.
+ */
+let mermaidBundleSource: Promise<string | undefined> | undefined;
+
+function getMermaidBundleSource(): Promise<string | undefined> {
+	if (mermaidBundleSource === undefined) {
+		mermaidBundleSource = readMermaidBundleSource();
+	}
+	return mermaidBundleSource;
+}
+
+async function readMermaidBundleSource(): Promise<string | undefined> {
+	const bundlePath = getMermaidBundlePath();
+	if (bundlePath === undefined) {
+		console.warn(
+			`Unable to locate ${MERMAID_SCRIPT_FILE}; Mermaid diagrams are exported as plain text.`
+		);
+		return undefined;
+	}
+
+	try {
+		return await fs.promises.readFile(bundlePath, 'utf8');
+	} catch (error) {
+		console.warn(
+			`Unable to read ${MERMAID_SCRIPT_FILE}; Mermaid diagrams are exported as plain text.`,
+			error
+		);
+		return undefined;
+	}
+}
+
+function getExtensionRootPath(): string | undefined {
+	const extension = vscode.extensions.getExtension(EXTENSION_ID);
+	if (extension) {
+		return extension.extensionUri.fsPath;
+	}
+	const moduleRoot = path.join(__dirname, '..');
+	return fs.existsSync(path.join(moduleRoot, 'package.json')) ? moduleRoot : undefined;
 }
 
 function resolveMarkdownStyle(style: string, resourceUri: vscode.Uri): string {
@@ -1161,8 +1279,13 @@ function appendThemeClass(html: string): string {
 	);
 }
 
+type ActiveExport = {
+	cancellation: vscode.CancellationTokenSource;
+	done: Promise<void>;
+};
+
 // track currently active export so we don't run two exports at once
-let activeExportCancellation: vscode.CancellationTokenSource | undefined = undefined;
+let activeExport: ActiveExport | undefined = undefined;
 
 export async function activate(context: vscode.ExtensionContext) {
 	// Ensure the export button is hidden until we obtain a valid preview provider
@@ -1170,90 +1293,73 @@ export async function activate(context: vscode.ExtensionContext) {
 	// preview window is already open at the time the extension is installed or enabled
 	void vscode.commands.executeCommand('setContext', CONTEXT_HAS_PROVIDER, false);
 
-		context.subscriptions.push(
-			vscode.commands.registerCommand(CMD_EXPORT_PREVIEW, async () => {
-				// If an export is already active, offer to cancel it or abort starting a new one
-				if (activeExportCancellation && !activeExportCancellation.token.isCancellationRequested) {
-					const choice = await vscode.window.showInformationMessage(
-						'Another export is already in progress.',
-						{ modal: false },
-						'Cancel and start new'
-					);
-					if (choice !== 'Cancel and start new') {
-						return; // abort starting a new export
-					}
-					// cancel the previous export and continue
-					activeExportCancellation.cancel();
+	// Registered exactly once per activation: registering it per export leaked the command and
+	// left the status bar cancel button pointing at a stale token source.
+	context.subscriptions.push(
+		vscode.commands.registerCommand(CMD_CANCEL_PREVIEW, () => {
+			if (activeExport === undefined) {
+				void vscode.window.showInformationMessage('No preview export is running.');
+				return;
+			}
+			activeExport.cancellation.cancel();
+		})
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand(CMD_EXPORT_PREVIEW, async () => {
+			// If an export is already active, offer to cancel it or abort starting a new one
+			if (activeExport !== undefined) {
+				const choice = await vscode.window.showInformationMessage(
+					'Another export is already in progress.',
+					{ modal: false },
+					'Cancel and start new'
+				);
+				if (choice !== 'Cancel and start new') {
+					return; // abort starting a new export
 				}
+				// Cancel the previous export and wait until it released its state, otherwise both
+				// tasks could write output files and fight over the status bar item.
+				const previousExport = activeExport;
+				previousExport.cancellation.cancel();
+				await previousExport.done;
+			}
 
-				const cancellationTokenSource = new vscode.CancellationTokenSource();
-				activeExportCancellation = cancellationTokenSource;
+			const cancellationTokenSource = new vscode.CancellationTokenSource();
+			const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
+			statusBarItem.text = STATUS_TEXT_EXPORTING;
+			statusBarItem.command = CMD_CANCEL_PREVIEW;
+			statusBarItem.show();
 
-				// Register the token source with the context for disposal
-				context.subscriptions.push(cancellationTokenSource);
+			let resolveDone: () => void = () => undefined;
+			const done = new Promise<void>((resolve) => {
+				resolveDone = resolve;
+			});
+			const currentExport: ActiveExport = { cancellation: cancellationTokenSource, done };
+			activeExport = currentExport;
 
-				// Declare disposables here so we can clean them up even if errors occur
-				let statusBarItem: vscode.StatusBarItem | undefined;
-				let cancelDisposable: vscode.Disposable | undefined;
-
-				try {
-					// Create a status bar item to allow cancellation
-					statusBarItem = vscode.window.createStatusBarItem(
-						vscode.StatusBarAlignment.Left
+			try {
+				await markdownHelper.render(cancellationTokenSource.token);
+			} catch (error) {
+				if (cancellationTokenSource.token.isCancellationRequested) {
+					console.log('Operation was cancelled by user');
+				} else {
+					console.error('Error in preview generation:', error);
+					void vscode.window.showErrorMessage(
+						`Failed to generate preview: ${getErrorMessage(error)}`
 					);
-					statusBarItem.text = STATUS_TEXT_EXPORTING;
-					statusBarItem.command = CMD_CANCEL_PREVIEW;
-					statusBarItem.show();
-					context.subscriptions.push(statusBarItem);
-
-					// Register a command to cancel the operation
-					cancelDisposable = vscode.commands.registerCommand(
-						CMD_CANCEL_PREVIEW,
-						() => {
-							cancellationTokenSource.cancel();
-							statusBarItem?.hide();
-							vscode.window.showInformationMessage(
-								'Preview export cancelled'
-							);
-						}
-					);
-					context.subscriptions.push(cancelDisposable);
-
-					// Render the preview to HTML
-					await markdownHelper.render(cancellationTokenSource.token);
-
-					// Clean up on success
-					statusBarItem.hide();
-					cancelDisposable.dispose();
-				} catch (error) {
-					if (cancellationTokenSource.token.isCancellationRequested) {
-						console.log('Operation was cancelled by user');
-					} else {
-						console.error('Error in preview generation:', error);
-						vscode.window.showErrorMessage(`Failed to generate preview: ${error}`);
-					}
-				} finally {
-					// Ensure we always hide and dispose the status bar and the cancel command
-					try {
-						statusBarItem?.hide();
-						statusBarItem?.dispose();
-					} catch (e) {
-						// ignore
-					}
-					try {
-						cancelDisposable?.dispose();
-					} catch (e) {
-						// ignore
-					}
-					// Always dispose of the token source
-					cancellationTokenSource.dispose();
-					// Clear active marker so new exports can start
-					if (activeExportCancellation === cancellationTokenSource) {
-						activeExportCancellation = undefined;
-					}
 				}
-			})
-		);
+			} finally {
+				// Every path (success, cancellation, exception) must release the shared state
+				statusBarItem.hide();
+				statusBarItem.dispose();
+				cancellationTokenSource.dispose();
+				if (activeExport === currentExport) {
+					activeExport = undefined;
+				}
+				resolveDone();
+			}
+		})
+	);
 
 	// Register the markdown-it plugin
 	return {
@@ -1273,4 +1379,10 @@ export async function activate(context: vscode.ExtensionContext) {
 			return md;
 		},
 	};
+}
+
+export function deactivate(): void {
+	// Never leave a cancelled export behind when the extension host goes away
+	activeExport?.cancellation.cancel();
+	activeExport = undefined;
 }

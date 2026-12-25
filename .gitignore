@@ -3,3 +3,4 @@ node_modules
 .vscode-test/
 .vs/
 *.vsix
+media/mermaid.min.js
