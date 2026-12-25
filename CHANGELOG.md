@@ -2,6 +2,12 @@
 
 All notable changes to the "markdown-preview-export" extension will be documented in this file.
 
+## [0.0.6]
+
+- Save exports beside the Markdown source by default.
+- Resolve built-in VS Code preview assets through the running installation (`vscode.env.appRoot`) or the mounted Windows installation when the Markdown file lives in WSL.
+- Inline preview stylesheets (and their fonts as data URIs) when the VS Code installation behind a `vscode-remote://` or `.vscode-server` asset URL cannot be mapped to a browser-accessible path, so exported files keep their styling on Windows.
+
 ## [0.0.3]
 
 - Fixed compatibility with current VS Code by using the public `markdown.api.render` API, with a fallback to the legacy private API for older builds.

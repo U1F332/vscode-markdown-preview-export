@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type MarkdownIt from 'markdown-it';
 import { spawn } from 'child_process';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
@@ -16,6 +17,7 @@ const CONFIG_OUTPUT_MODE = 'outputMode';
 const OUTPUT_MODE_TEMP = 'temp';
 const OUTPUT_MODE_BESIDE_MARKDOWN = 'besideMarkdown';
 const OUTPUT_MODE_ASK = 'ask';
+const DEFAULT_OUTPUT_MODE = OUTPUT_MODE_BESIDE_MARKDOWN;
 const DEFAULT_OUTPUT_FILE_NAME = 'markdown-preview.html';
 const OPEN_IN_BROWSER_LABEL = 'Open in Browser';
 const REVEAL_IN_EXPLORER_LABEL = 'Reveal in Explorer';
@@ -170,7 +172,7 @@ async function getOutputFile(document: vscode.TextDocument): Promise<vscode.Uri 
 function getOutputModeConfiguration(resourceUri: vscode.Uri): OutputMode {
 	const value = vscode.workspace
 		.getConfiguration(CONFIG_SECTION, resourceUri)
-		.get<string>(CONFIG_OUTPUT_MODE, OUTPUT_MODE_TEMP);
+		.get<string>(CONFIG_OUTPUT_MODE, DEFAULT_OUTPUT_MODE);
 
 	switch (value) {
 		case OUTPUT_MODE_BESIDE_MARKDOWN:
@@ -178,7 +180,7 @@ function getOutputModeConfiguration(resourceUri: vscode.Uri): OutputMode {
 		case OUTPUT_MODE_TEMP:
 			return value;
 		default:
-			return OUTPUT_MODE_TEMP;
+			return DEFAULT_OUTPUT_MODE;
 	}
 }
 
@@ -310,12 +312,13 @@ async function renderPreviewDocument(
 	const html = legacyHtml !== undefined
 		? legacyHtml
 		: await renderMarkdownDocument(document, token);
-	return rewriteImageSources(
+	const htmlWithImages = await rewriteImageSources(
 		html,
 		document.uri,
 		getEmbedLocalImagesConfiguration(document.uri),
 		token
 	);
+	return rewriteRemoteAssetUrls(htmlWithImages);
 }
 
 async function tryRenderWithPreviewProvider(
@@ -453,12 +456,13 @@ function getContributedMarkdownPreviewStyleUris(): vscode.Uri[] {
 		if (!Array.isArray(contributedStyles)) {
 			continue;
 		}
+		const extensionUri = getWslMountedVscodeExtensionUri(extension.id) ?? extension.extensionUri;
 		for (const style of contributedStyles) {
 			if (typeof style !== 'string') {
 				continue;
 			}
 			try {
-				styleUris.push(vscode.Uri.joinPath(extension.extensionUri, style));
+				styleUris.push(vscode.Uri.joinPath(extensionUri, style));
 			} catch (error) {
 				console.warn(`Unable to resolve markdown preview style ${style}`, error);
 			}
@@ -474,12 +478,13 @@ function getContributedMarkdownPreviewScriptUris(): vscode.Uri[] {
 		if (!Array.isArray(contributedScripts)) {
 			continue;
 		}
+		const extensionUri = getWslMountedVscodeExtensionUri(extension.id) ?? extension.extensionUri;
 		for (const script of contributedScripts) {
 			if (typeof script !== 'string') {
 				continue;
 			}
 			try {
-				scriptUris.push(vscode.Uri.joinPath(extension.extensionUri, script));
+				scriptUris.push(vscode.Uri.joinPath(extensionUri, script));
 			} catch (error) {
 				console.warn(`Unable to resolve markdown preview script ${script}`, error);
 			}
@@ -716,7 +721,388 @@ function resolveRelativeBrowserUrl(reference: string, baseDirectory: vscode.Uri)
 }
 
 function uriToBrowserUrl(uri: vscode.Uri): string {
+	if (isWslRemote()) {
+		const wslPath = uri.scheme === 'file'
+			? uri.fsPath
+			: uri.scheme === 'vscode-remote' && uri.authority.toLowerCase().startsWith('wsl+')
+				? uri.path
+				: undefined;
+		if (wslPath) {
+			const windowsFileUrl = getWindowsFileUrlFromWslPath(wslPath);
+			if (windowsFileUrl) {
+				return windowsFileUrl;
+			}
+		}
+	}
 	return uri.scheme === 'file' ? pathToFileURL(uri.fsPath).toString() : uri.toString();
+}
+
+export function getWindowsFileUrlFromWslPath(wslPath: string): string | undefined {
+	const match = wslPath.match(/^\/mnt\/([a-z])(?:\/(.*))?$/i);
+	if (!match) {
+		return undefined;
+	}
+	const drive = match[1].toUpperCase();
+	const encodedPath = (match[2] ?? '').split('/').map(encodeURIComponent).join('/');
+	return `file:///${drive}:/${encodedPath}`;
+}
+
+function isWslRemote(): boolean {
+	return vscode.env.remoteName?.toLowerCase().startsWith('wsl') ?? false;
+}
+
+type WslVscodeInstall = {
+	extensionsRoot: string;
+	extensions: Map<string, vscode.Uri>;
+};
+
+let wslVscodeInstall: WslVscodeInstall | undefined;
+
+function getWslMountedVscodeInstall(): WslVscodeInstall | undefined {
+	if (!isWslRemote()) {
+		return undefined;
+	}
+	wslVscodeInstall ??= findWslMountedVscodeInstall();
+	return wslVscodeInstall;
+}
+
+function getWslMountedVscodeExtensionUri(extensionId: string): vscode.Uri | undefined {
+	return getWslMountedVscodeInstall()?.extensions.get(extensionId.toLowerCase());
+}
+
+function findWslMountedVscodeInstall(): WslVscodeInstall | undefined {
+	let fallback: WslVscodeInstall | undefined;
+	for (const installRoot of getWslMountedVscodeInstallCandidates()) {
+		const extensionsRoot = path.posix.join(installRoot, 'resources', 'app', 'extensions');
+		if (!fs.existsSync(extensionsRoot)) {
+			continue;
+		}
+		const extensions = readWslMountedExtensions(extensionsRoot);
+		if (!extensions.has('vscode.markdown-language-features')) {
+			continue;
+		}
+		const install: WslVscodeInstall = { extensionsRoot, extensions };
+		if (isMatchingVscodeVersion(installRoot)) {
+			return install;
+		}
+		fallback ??= install;
+	}
+	if (!fallback) {
+		console.warn(
+			'Unable to locate the Windows VS Code installation under the WSL /mnt mounts; built-in preview styles will be inlined into the exported HTML.'
+		);
+	}
+	return fallback;
+}
+
+function readWslMountedExtensions(extensionsRoot: string): Map<string, vscode.Uri> {
+	const extensions = new Map<string, vscode.Uri>();
+	const entries = readDirectoryEntries(extensionsRoot);
+	if (entries.length === 0) {
+		return extensions;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) {
+			continue;
+		}
+		const extensionPath = path.posix.join(extensionsRoot, entry.name);
+		try {
+			const packageJson = JSON.parse(
+				fs.readFileSync(path.posix.join(extensionPath, 'package.json'), 'utf8')
+			) as { name?: unknown; publisher?: unknown };
+			if (typeof packageJson.name === 'string' && typeof packageJson.publisher === 'string') {
+				extensions.set(
+					`${packageJson.publisher}.${packageJson.name}`.toLowerCase(),
+					vscode.Uri.file(extensionPath)
+				);
+			}
+		} catch {
+			// Not every built-in extension folder ships a readable package.json.
+		}
+	}
+	return extensions;
+}
+
+function isMatchingVscodeVersion(installRoot: string): boolean {
+	try {
+		const appPackage = JSON.parse(
+			fs.readFileSync(path.posix.join(installRoot, 'resources', 'app', 'package.json'), 'utf8')
+		) as { version?: unknown };
+		return appPackage.version === vscode.version;
+	} catch {
+		return false;
+	}
+}
+
+function getWslMountedVscodeInstallCandidates(): string[] {
+	const candidates = new Set<string>();
+	const addUserInstall = (profilePath: string) => {
+		candidates.add(path.join(profilePath, 'AppData', 'Local', 'Programs', 'Microsoft VS Code'));
+		candidates.add(path.join(profilePath, 'AppData', 'Local', 'Programs', 'Microsoft VS Code Insiders'));
+	};
+	for (const windowsPath of [process.env.USERPROFILE, process.env.LOCALAPPDATA]) {
+		if (!windowsPath) {
+			continue;
+		}
+		const match = windowsPath.match(/^([a-z]):[\\/](.*)$/i);
+		if (match) {
+			const mountedPath = path.posix.join('/mnt', match[1].toLowerCase(), ...match[2].split(/[\\/]+/));
+			if (windowsPath === process.env.USERPROFILE) {
+				addUserInstall(mountedPath);
+			} else {
+				candidates.add(path.join(mountedPath, 'Programs', 'Microsoft VS Code'));
+				candidates.add(path.join(mountedPath, 'Programs', 'Microsoft VS Code Insiders'));
+			}
+		}
+	}
+	for (const pathEntry of (process.env.PATH ?? '').split(path.delimiter)) {
+		const normalizedEntry = pathEntry.replace(/\\/g, '/').replace(/\/+$/, '');
+		if (/^\/mnt\/[a-z]\/.*\/Microsoft VS Code(?: Insiders)?\/bin$/i.test(normalizedEntry)) {
+			candidates.add(path.posix.dirname(normalizedEntry));
+		}
+	}
+	if (fs.existsSync('/mnt')) {
+		for (const mount of readDirectoryEntries('/mnt')) {
+			if (!mount.isDirectory() || !/^[a-z]$/i.test(mount.name)) {
+				continue;
+			}
+			const driveRoot = path.join('/mnt', mount.name);
+			candidates.add(path.join(driveRoot, 'Program Files', 'Microsoft VS Code'));
+			candidates.add(path.join(driveRoot, 'Program Files', 'Microsoft VS Code Insiders'));
+			candidates.add(path.join(driveRoot, 'Program Files (x86)', 'Microsoft VS Code'));
+			const usersRoot = path.join(driveRoot, 'Users');
+			for (const user of readDirectoryEntries(usersRoot)) {
+				if (user.isDirectory()) {
+					addUserInstall(path.join(usersRoot, user.name));
+				}
+			}
+		}
+	}
+	return Array.from(candidates);
+}
+
+function readDirectoryEntries(directory: string): fs.Dirent[] {
+	try {
+		return fs.readdirSync(directory, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+}
+
+const WSL_EXTENSION_ASSET_PATH = /(?:^|\/)extensions\/([^/]+)\/(.+)$/;
+const HTML_LINK_TAG = /([ \t]*)<link\b[^>]*>/gi;
+const HTML_URL_ATTRIBUTE = /(\s(?:href|src)=")([^"]*)(")/gi;
+const CSS_URL_REFERENCE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+
+const FONT_MIME_TYPES: Record<string, string> = {
+	'.eot': 'application/vnd.ms-fontobject',
+	'.otf': 'font/otf',
+	'.ttf': 'font/ttf',
+	'.woff': 'font/woff',
+	'.woff2': 'font/woff2',
+};
+
+export type WslAssetRewriteOptions = {
+	windowsExtensionsRoot?: string;
+	assetExists?: (windowsPath: string) => boolean;
+	readAsset?: (assetPath: string) => Buffer | undefined;
+};
+
+/**
+ * Rewrites asset references that point into the remote VS Code server (for example
+ * file:///home/<user>/.vscode-server/bin/<commit>/extensions/...) so a browser running on the
+ * Windows host can load them: paths are mapped onto the mounted Windows installation, and
+ * stylesheets that cannot be mapped are inlined into the document.
+ */
+export function rewriteWslAssetUrls(html: string, options: WslAssetRewriteOptions = {}): string {
+	const assetExists = options.assetExists ?? ((windowsPath: string) => fs.existsSync(windowsPath));
+	const readAsset = options.readAsset ?? readFileIfExists;
+	const inlineStyles: string[] = [];
+
+	let result = html.replace(HTML_LINK_TAG, (tag: string, indent: string) => {
+		const href = getHtmlAttribute(tag, 'href');
+		if (!href) {
+			return tag;
+		}
+		const windowsFileUrl = mapWslAssetUrl(href, options.windowsExtensionsRoot, assetExists);
+		if (windowsFileUrl) {
+			return setHtmlAttribute(tag, 'href', windowsFileUrl);
+		}
+		const styleContent = readInlineStyleSheet(href, readAsset);
+		if (styleContent === undefined) {
+			return tag;
+		}
+		inlineStyles.push(`${indent}<style data-source="${escapeHtmlAttribute(href)}">\n${styleContent}\n${indent}</style>`);
+		return '';
+	});
+
+	result = result.replace(
+		HTML_URL_ATTRIBUTE,
+		(match: string, prefix: string, url: string, suffix: string) => {
+			const windowsFileUrl = mapWslAssetUrl(url, options.windowsExtensionsRoot, assetExists);
+			return windowsFileUrl ? `${prefix}${escapeHtmlAttribute(windowsFileUrl)}${suffix}` : match;
+		}
+	);
+
+	if (inlineStyles.length === 0) {
+		return result;
+	}
+	const styleBlock = inlineStyles.join('\n\t');
+	return result.includes('</head>')
+		? result.replace('</head>', `${styleBlock}\n</head>`)
+		: `${styleBlock}\n${result}`;
+}
+
+function mapWslAssetUrl(
+	url: string,
+	windowsExtensionsRoot: string | undefined,
+	assetExists: (windowsPath: string) => boolean
+): string | undefined {
+	const wslPath = getWslPathFromUrl(url);
+	if (!wslPath) {
+		return undefined;
+	}
+	const mountedFileUrl = getWindowsFileUrlFromWslPath(wslPath);
+	if (mountedFileUrl) {
+		return mountedFileUrl;
+	}
+	const extensionAsset = WSL_EXTENSION_ASSET_PATH.exec(wslPath);
+	if (extensionAsset && windowsExtensionsRoot) {
+		const windowsPath = joinExtensionAssetPath(
+			windowsExtensionsRoot,
+			extensionAsset[1],
+			extensionAsset[2]
+		);
+		if (assetExists(windowsPath)) {
+			const mappedFileUrl = toBrowserFileUrl(windowsPath);
+			if (mappedFileUrl) {
+				return mappedFileUrl;
+			}
+		}
+	}
+	return getNativeBrowserFileUrl(wslPath);
+}
+
+function joinExtensionAssetPath(
+	extensionsRoot: string,
+	extensionName: string,
+	assetPath: string
+): string {
+	const join = /^[a-z]:[\\/]/i.test(extensionsRoot) ? path.win32.join : path.posix.join;
+	return join(extensionsRoot, extensionName, assetPath);
+}
+
+function toBrowserFileUrl(filePath: string): string | undefined {
+	const mountedFileUrl = getWindowsFileUrlFromWslPath(filePath);
+	if (mountedFileUrl) {
+		return mountedFileUrl;
+	}
+	return /^[a-z]:[\\/]/i.test(filePath) || filePath.startsWith('\\\\')
+		? pathToFileURL(filePath).toString()
+		: undefined;
+}
+
+/**
+ * Resolves paths that are already native to this machine (macOS/Linux installs, WSL mounts), so
+ * their URLs stay untouched instead of being inlined. Remote server paths are intentionally not
+ * resolved here: a browser on the host cannot open them.
+ */
+function getNativeBrowserFileUrl(filePath: string): string | undefined {
+	if (isWslRemote() || process.platform === 'win32') {
+		return undefined;
+	}
+	return path.isAbsolute(filePath) ? pathToFileURL(filePath).toString() : undefined;
+}
+
+function getWslPathFromUrl(url: string): string | undefined {
+	if (!/^(?:file|vscode-remote):/i.test(url)) {
+		return undefined;
+	}
+	try {
+		return decodeURIComponent(new URL(url).pathname);
+	} catch {
+		return undefined;
+	}
+}
+
+function readInlineStyleSheet(
+	url: string,
+	readAsset: (assetPath: string) => Buffer | undefined
+): string | undefined {
+	const stylePath = getWslPathFromUrl(url);
+	if (!stylePath || !/\.css$/i.test(stylePath)) {
+		return undefined;
+	}
+	const content = readAsset(stylePath);
+	if (!content) {
+		return undefined;
+	}
+	return inlineCssAssetReferences(content.toString('utf8'), path.posix.dirname(stylePath), readAsset);
+}
+
+function inlineCssAssetReferences(
+	css: string,
+	styleDirectory: string,
+	readAsset: (assetPath: string) => Buffer | undefined
+): string {
+	return css.replace(CSS_URL_REFERENCE, (match: string, _quote: string, reference: string) => {
+		if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(reference)) {
+			return match;
+		}
+		const assetPath = reference.startsWith('/')
+			? reference
+			: path.posix.join(styleDirectory, reference);
+		const content = readAsset(assetPath);
+		if (!content) {
+			return match;
+		}
+		return `url("data:${getAssetMimeType(assetPath)};base64,${content.toString('base64')}")`;
+	});
+}
+
+function getAssetMimeType(assetPath: string): string {
+	const extension = path.posix.extname(assetPath).toLowerCase();
+	return IMAGE_MIME_TYPES[extension] ?? FONT_MIME_TYPES[extension] ?? 'application/octet-stream';
+}
+
+function readFileIfExists(assetPath: string): Buffer | undefined {
+	try {
+		return fs.readFileSync(assetPath);
+	} catch {
+		return undefined;
+	}
+}
+
+function rewriteRemoteAssetUrls(html: string): string {
+	return rewriteWslAssetUrls(html, {
+		windowsExtensionsRoot: getPreviewAssetExtensionsRoot(),
+	});
+}
+
+let previewAssetExtensionsRoot: string | undefined | null = null;
+
+/**
+ * Returns the `extensions` folder of the VS Code installation that owns the exported preview
+ * assets. `vscode.env.appRoot` points at the running installation, which is the Windows one when a
+ * Windows VS Code window opened the Markdown file through `\\wsl$`; inside a WSL remote session it
+ * points at the server, so the mounted Windows installation is preferred there instead.
+ */
+export function getPreviewAssetExtensionsRoot(): string | undefined {
+	if (previewAssetExtensionsRoot !== null) {
+		return previewAssetExtensionsRoot;
+	}
+	previewAssetExtensionsRoot = findPreviewAssetExtensionsRoot();
+	return previewAssetExtensionsRoot;
+}
+
+function findPreviewAssetExtensionsRoot(): string | undefined {
+	if (!isWslRemote() && vscode.env.appRoot) {
+		const extensionsRoot = path.join(vscode.env.appRoot, 'extensions');
+		if (fs.existsSync(extensionsRoot)) {
+			return extensionsRoot;
+		}
+	}
+	return getWslMountedVscodeInstall()?.extensionsRoot;
 }
 
 function isExternalUri(value: string): boolean {

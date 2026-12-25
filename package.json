@@ -2,7 +2,7 @@
   "name": "markdown-preview-export",
   "displayName": "markdown-preview-export",
   "description": "Export the contents of the markdown preview editor as HTML",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "publisher": "jonlester",
   "repository": "https://github.com/jonlester/vscode-markdown-preview-export",
   "engines": {
@@ -47,7 +47,7 @@
 				},
 				"markdownPreviewExport.outputMode": {
 					"type": "string",
-					"default": "temp",
+					"default": "besideMarkdown",
 					"description": "Controls where exported Markdown preview HTML files are saved.",
 					"enum": [
 						"temp",

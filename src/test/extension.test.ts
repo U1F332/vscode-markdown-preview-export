@@ -9,9 +9,12 @@ import * as vscode from 'vscode';
 import {
 	getBesideMarkdownOutputUri,
 	getMarkdownPreviewStyleLinks,
+	getPreviewAssetExtensionsRoot,
+	getWindowsFileUrlFromWslPath,
 	getWindowsOpenFileCommand,
 	restoreOriginalImageSources,
 	rewriteImageSources,
+	rewriteWslAssetUrls,
 } from '../extension';
 
 suite('Extension Test Suite', function () {
@@ -157,6 +160,95 @@ suite('Extension Test Suite', function () {
 		} else {
 			assert.strictEqual(outputUri?.fsPath, expected);
 		}
+	});
+
+	test('Builds beside-markdown output URI for WSL remote documents', () => {
+		const sourceUri = vscode.Uri.parse('vscode-remote://wsl+Ubuntu/mnt/c/workspace/docs/readme.md');
+		const outputUri = getBesideMarkdownOutputUri(sourceUri);
+
+		assert.strictEqual(outputUri?.scheme, 'vscode-remote');
+		assert.strictEqual(outputUri?.authority, 'wsl+Ubuntu');
+		assert.strictEqual(outputUri?.path, '/mnt/c/workspace/docs/readme.html');
+	});
+
+	test('Converts WSL mounted paths to Windows browser file URLs', () => {
+		assert.strictEqual(
+			getWindowsFileUrlFromWslPath('/mnt/c/Program Files/Microsoft VS Code/markdown #1.css'),
+			'file:///C:/Program%20Files/Microsoft%20VS%20Code/markdown%20%231.css'
+		);
+		assert.strictEqual(getWindowsFileUrlFromWslPath('/home/user/preview.css'), undefined);
+	});
+
+	test('Rewrites remote preview assets to the mounted Windows installation', () => {
+		const html = [
+			'<html>',
+			'<head>',
+			'\t<link rel="stylesheet" type="text/css" href="file:///home/user/.vscode-server/bin/5333c1dd/extensions/markdown-language-features/media/markdown.css">',
+			'\t<link rel="stylesheet" type="text/css" href="file:///mnt/c/docs/user.css">',
+			'\t<base href="file:///home/user/docs/readme.md">',
+			'</head>',
+			'<body></body>',
+			'</html>',
+		].join('\n');
+
+		const rewritten = rewriteWslAssetUrls(html, {
+			windowsExtensionsRoot: '/mnt/c/Program Files/Microsoft VS Code/resources/app/extensions',
+			assetExists: () => true,
+		});
+
+		assert.ok(
+			rewritten.includes(
+				'href="file:///C:/Program%20Files/Microsoft%20VS%20Code/resources/app/extensions/markdown-language-features/media/markdown.css"'
+			)
+		);
+		assert.ok(rewritten.includes('href="file:///C:/docs/user.css"'));
+		assert.ok(!rewritten.includes('.vscode-server'));
+		assert.ok(rewritten.includes('<base href="file:///home/user/docs/readme.md">'));
+	});
+
+	test('Inlines remote preview stylesheets when the Windows installation is unknown', () => {
+		const html = [
+			'<html>',
+			'<head>',
+			'\t<link rel="stylesheet" type="text/css" href="file:///home/user/.vscode-server/bin/5333c1dd/extensions/markdown-math/notebook-out/katex.min.css">',
+			'</head>',
+			'<body></body>',
+			'</html>',
+		].join('\n');
+
+		const rewritten = rewriteWslAssetUrls(html, {
+			readAsset: (assetPath) =>
+				assetPath.endsWith('.css')
+					? Buffer.from('@font-face{src:url(fonts/KaTeX_Main-Regular.woff2) format("woff2");}')
+					: Buffer.from('wOF2'),
+		});
+
+		assert.ok(!rewritten.includes('<link'));
+		assert.ok(
+			rewritten.includes(
+				'<style data-source="file:///home/user/.vscode-server/bin/5333c1dd/extensions/markdown-math/notebook-out/katex.min.css">'
+			)
+		);
+		assert.ok(rewritten.includes('url("data:font/woff2;base64,d09GMg==")'));
+		assert.ok(rewritten.indexOf('<style') < rewritten.indexOf('</head>'));
+	});
+
+	test('Resolves remote preview stylesheets through the running VS Code installation', () => {
+		const extensionsRoot = getPreviewAssetExtensionsRoot();
+		assert.ok(extensionsRoot, 'expected the VS Code extensions folder to be detected');
+
+		const html = '<link rel="stylesheet" href="file:///home/user/.vscode-server/bin/5333c1dd/extensions/markdown-language-features/media/markdown.css">';
+		const rewritten = rewriteWslAssetUrls(html, { windowsExtensionsRoot: extensionsRoot });
+
+		assert.ok(!rewritten.includes('.vscode-server'));
+		assert.ok(rewritten.includes('markdown-language-features/media/markdown.css"'));
+		assert.ok(rewritten.includes('href="file:///'));
+	});
+
+	test('Leaves preview assets untouched when the Windows installation is missing', () => {
+		const html = '<link rel="stylesheet" href="file:///home/user/.vscode-server/bin/5333c1dd/extensions/markdown-language-features/media/markdown.css">';
+
+		assert.strictEqual(rewriteWslAssetUrls(html, {}), html);
 	});
 
 	test('Builds beside-markdown output URI with unicode file names', () => {

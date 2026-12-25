@@ -1,8 +1,11 @@
 .vscode/**
+.vs/**
+.github/**
 .vscode-test/**
 src/**
 out/test/**
 .gitignore
+package-lock.json
 .yarnrc
 .vscodeignore.tmp
 vsc-extension-quickstart.md
