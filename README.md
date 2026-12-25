@@ -62,7 +62,7 @@ The extension hooks into the Markdown preview rendering process, captures the fu
 
 ### 0.0.7
 - Mermaid diagrams now render in exported HTML: the export inlines a self-contained classic Mermaid script (matching the Mermaid version of the built-in preview) because browsers refuse to load the preview's ES module graph from `file://`. The `markdown-mermaid` settings (`lightModeTheme`, `darkModeTheme`, `maxTextSize`) are honored.
-- Fixed `command 'markdown.cancelPreviewExport' already exists` and the stuck `Another export is already in progress.` state: the cancel command is registered once per activation, and a new export cancels and awaits the previous one before starting.
+- Fixed `command 'markdown.cancelPreviewExport' already exists` and the stuck `Another export is already in progress.` state: the cancel command is registered once per activation, a new export cancels and awaits the previous one before starting, and cancelling always releases the export slot even if the Markdown renderer ignores the cancellation token.
 
 ### 0.0.6
 - Exports now save beside the Markdown source by default (`markdownPreviewExport.outputMode` defaults to `besideMarkdown`).

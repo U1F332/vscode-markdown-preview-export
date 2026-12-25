@@ -1337,8 +1337,16 @@ export async function activate(context: vscode.ExtensionContext) {
 			const currentExport: ActiveExport = { cancellation: cancellationTokenSource, done };
 			activeExport = currentExport;
 
+			// The Markdown renderer does not always observe the cancellation token, so the command
+			// must also be able to finish (and release the export slot) as soon as the user cancels.
+			const renderPromise = markdownHelper.render(cancellationTokenSource.token);
+			renderPromise.catch(() => undefined);
+			const cancelled = new Promise<void>((resolve) => {
+				cancellationTokenSource.token.onCancellationRequested(() => resolve());
+			});
+
 			try {
-				await markdownHelper.render(cancellationTokenSource.token);
+				await Promise.race([renderPromise, cancelled]);
 			} catch (error) {
 				if (cancellationTokenSource.token.isCancellationRequested) {
 					console.log('Operation was cancelled by user');
