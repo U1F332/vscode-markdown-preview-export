@@ -28,6 +28,279 @@ const MERMAID_SCRIPT_FILE = 'mermaid.min.js';
 const MERMAID_DEFAULT_MAX_TEXT_SIZE = 50000;
 const MERMAID_DIAGRAM_ATTRIBUTE = /class=["'][^"']*\bmermaid\b[^"']*["']/i;
 
+/**
+ * Base styles that the VS Code webview shell injects into every webview document (see
+ * `out/vs/workbench/contrib/webview/browser/pre/index.html`). The Markdown preview stylesheets are
+ * written against this layer, and a standalone export has no webview shell to provide it.
+ */
+const WEBVIEW_DEFAULT_STYLES = `@layer vscode-default {
+	html {
+		scrollbar-color: var(--vscode-scrollbarSlider-background) var(--vscode-editor-background);
+	}
+
+	body {
+		overscroll-behavior-x: none;
+		background-color: transparent;
+		color: var(--vscode-editor-foreground);
+		font-family: var(--vscode-font-family);
+		font-weight: var(--vscode-font-weight);
+		font-size: var(--vscode-font-size);
+		margin: 0;
+		padding: 0 20px;
+	}
+
+	img, video {
+		max-width: 100%;
+		max-height: 100%;
+	}
+
+	a {
+		color: var(--vscode-textLink-foreground);
+	}
+
+	a code {
+		color: var(--vscode-textPreformat-foreground);
+		text-decoration: underline;
+	}
+
+	p > a {
+		text-decoration: var(--text-link-decoration);
+	}
+
+	a:hover {
+		color: var(--vscode-textLink-activeForeground);
+	}
+
+	a:focus,
+	input:focus,
+	select:focus,
+	textarea:focus {
+		outline: 1px solid -webkit-focus-ring-color;
+		outline-offset: -1px;
+	}
+
+	code {
+		font-family: var(--monaco-monospace-font);
+		color: var(--vscode-textPreformat-foreground);
+		background-color: var(--vscode-textPreformat-background);
+		padding: 1px 3px;
+		border-radius: 4px;
+	}
+
+	pre code {
+		background-color: transparent;
+		padding: 0;
+	}
+
+	blockquote {
+		background: var(--vscode-textBlockQuote-background);
+		border-color: var(--vscode-textBlockQuote-border);
+	}
+
+	kbd {
+		background-color: var(--vscode-keybindingLabel-background);
+		color: var(--vscode-keybindingLabel-foreground);
+		border-style: solid;
+		border-width: 1px;
+		border-radius: 3px;
+		border-color: var(--vscode-keybindingLabel-border);
+		border-bottom-color: var(--vscode-keybindingLabel-bottomBorder);
+		box-shadow: inset 0 -1px 0 var(--vscode-widget-shadow);
+		vertical-align: middle;
+		padding: 1px 3px;
+	}
+
+	::-webkit-scrollbar {
+		width: 10px;
+		height: 10px;
+	}
+
+	::-webkit-scrollbar-corner {
+		background-color: var(--vscode-editor-background);
+	}
+
+	::-webkit-scrollbar-thumb {
+		background-color: var(--vscode-scrollbarSlider-background);
+	}
+
+	::-webkit-scrollbar-thumb:hover {
+		background-color: var(--vscode-scrollbarSlider-hoverBackground);
+	}
+
+	::-webkit-scrollbar-thumb:active {
+		background-color: var(--vscode-scrollbarSlider-activeBackground);
+	}
+
+	::highlight(find-highlight) {
+		background-color: var(--vscode-editor-findMatchHighlightBackground);
+		color: var(--vscode-editor-findMatchHighlightForeground);
+	}
+
+	::highlight(current-find-highlight) {
+		background-color: var(--vscode-editor-findMatchBackground);
+		color: var(--vscode-editor-findMatchForeground);
+	}
+}`;
+
+/**
+ * A standalone page has no webview host element behind it, so the editor background has to be
+ * painted on the document itself to match the built-in preview.
+ */
+const EXPORT_DOCUMENT_STYLES = `html {
+	background-color: var(--vscode-editor-background, #ffffff);
+}`;
+
+type ThemeColorKind = 'dark' | 'light' | 'hcDark' | 'hcLight';
+
+/**
+ * Fallback values for the theme colors the preview stylesheets read. VS Code resolves these from
+ * its color registry when the active color theme does not define them, and a color theme file only
+ * carries the colors it overrides.
+ */
+const THEME_COLOR_DEFAULTS: Record<string, Partial<Record<ThemeColorKind, string>>> = {
+	'foreground': { dark: '#CCCCCC', light: '#616161', hcDark: '#FFFFFF', hcLight: '#292929' },
+	'focusBorder': { dark: '#007FD4', light: '#0090F1', hcDark: '#F38518', hcLight: '#006BBD' },
+	'contrastBorder': { hcDark: '#6FC3DF', hcLight: '#0F4A85' },
+	'widget.shadow': { dark: 'rgba(0, 0, 0, 0.36)', light: 'rgba(0, 0, 0, 0.16)' },
+	'widget.border': { hcDark: '#6FC3DF', hcLight: '#0F4A85' },
+	'editor.background': { dark: '#1E1E1E', light: '#FFFFFF', hcDark: '#000000', hcLight: '#FFFFFF' },
+	'editor.foreground': { dark: '#BBBBBB', light: '#333333', hcDark: '#FFFFFF', hcLight: '#292929' },
+	'editor.findMatchBackground': { dark: '#515C6A', light: '#A8AC94', hcDark: '#F38518', hcLight: '#006BBD' },
+	'editor.findMatchForeground': { hcDark: '#FFFFFF', hcLight: '#000000' },
+	'editor.findMatchHighlightBackground': {
+		dark: '#EA5C0055',
+		light: '#EA5C0055',
+		hcDark: 'rgba(243, 133, 24, 0.35)',
+		hcLight: 'rgba(0, 107, 189, 0.35)',
+	},
+	'editor.findMatchHighlightForeground': { hcDark: '#FFFFFF', hcLight: '#000000' },
+	'editorGutter.modifiedBackground': {
+		dark: '#1B81A8',
+		light: '#2090D3',
+		hcDark: '#1B81A8',
+		hcLight: '#2090D3',
+	},
+	'editorWidget.foreground': { dark: '#CCCCCC', light: '#616161', hcDark: '#FFFFFF', hcLight: '#292929' },
+	'editorWidget.border': {
+		dark: 'rgba(187, 187, 187, 0.2)',
+		light: 'rgba(51, 51, 51, 0.2)',
+		hcDark: '#6FC3DF',
+		hcLight: '#0F4A85',
+	},
+	'editorError.foreground': { dark: '#F14C4C', light: '#E51400', hcDark: '#F48771', hcLight: '#B5200D' },
+	'inputValidation.errorBackground': {
+		dark: '#5A1D1D',
+		light: '#F2DEDE',
+		hcDark: '#000000',
+		hcLight: '#FFFFFF',
+	},
+	'testing.iconPassed': { dark: '#73C991', light: '#73C991', hcDark: '#73C991', hcLight: '#007100' },
+	'toolbar.hoverBackground': { dark: '#5A5D5E50', light: '#B8B8B850' },
+	'toolbar.activeBackground': { dark: '#5A5D5E6A', light: '#B8B8B86A' },
+	'scrollbarSlider.background': {
+		dark: 'rgba(121, 121, 121, 0.4)',
+		light: 'rgba(100, 100, 100, 0.4)',
+		hcDark: 'rgba(111, 195, 223, 0.6)',
+		hcLight: 'rgba(15, 74, 133, 0.4)',
+	},
+	'scrollbarSlider.hoverBackground': {
+		dark: 'rgba(100, 100, 100, 0.7)',
+		light: 'rgba(100, 100, 100, 0.7)',
+		hcDark: 'rgba(111, 195, 223, 0.8)',
+		hcLight: 'rgba(15, 74, 133, 0.8)',
+	},
+	'scrollbarSlider.activeBackground': {
+		dark: 'rgba(191, 191, 191, 0.4)',
+		light: 'rgba(0, 0, 0, 0.6)',
+		hcDark: 'rgba(111, 195, 223, 1)',
+		hcLight: 'rgba(15, 74, 133, 1)',
+	},
+	'keybindingLabel.background': {
+		dark: 'rgba(128, 128, 128, 0.17)',
+		light: 'rgba(221, 221, 221, 0.4)',
+		hcDark: 'transparent',
+		hcLight: 'transparent',
+	},
+	'keybindingLabel.foreground': {
+		dark: '#CCCCCC',
+		light: '#555555',
+		hcDark: '#FFFFFF',
+		hcLight: '#292929',
+	},
+	'keybindingLabel.border': {
+		dark: 'rgba(51, 51, 51, 0.6)',
+		light: 'rgba(204, 204, 204, 0.4)',
+		hcDark: 'rgba(111, 195, 223, 1)',
+		hcLight: '#0F4A85',
+	},
+	'keybindingLabel.bottomBorder': {
+		dark: 'rgba(68, 68, 68, 0.6)',
+		light: 'rgba(187, 187, 187, 0.4)',
+		hcDark: 'rgba(111, 195, 223, 1)',
+		hcLight: '#292929',
+	},
+	'textLink.foreground': {
+		dark: '#3794FF',
+		light: '#006AB1',
+		hcDark: '#21A6FF',
+		hcLight: '#0F4A85',
+	},
+	'textLink.activeForeground': {
+		dark: '#3794FF',
+		light: '#006AB1',
+		hcDark: '#21A6FF',
+		hcLight: '#0F4A85',
+	},
+	'textPreformat.foreground': {
+		dark: '#D7BA7D',
+		light: '#A31515',
+		hcDark: '#FFFFFF',
+		hcLight: '#FFFFFF',
+	},
+	'textPreformat.background': {
+		dark: '#FFFFFF1A',
+		light: '#0000001A',
+		hcLight: '#09345F',
+	},
+	'textBlockQuote.background': {
+		dark: '#222222',
+		light: '#F2F2F2',
+		hcLight: '#F2F2F2',
+	},
+	'textBlockQuote.border': {
+		dark: '#007ACC80',
+		light: '#007ACC80',
+		hcDark: '#FFFFFF',
+		hcLight: '#292929',
+	},
+	'textCodeBlock.background': {
+		dark: '#0A0A0A66',
+		light: '#DCDCDC66',
+		hcDark: '#000000',
+		hcLight: '#F2F2F2',
+	},
+	'textSeparator.foreground': {
+		dark: '#FFFFFF2E',
+		light: '#0000002E',
+		hcDark: '#000000',
+		hcLight: '#292929',
+	},
+};
+
+/**
+ * Theme names that VS Code still resolves through a legacy alias before loading the color theme.
+ */
+const LEGACY_COLOR_THEME_NAMES: Record<string, string> = {
+	'Default Dark Modern': 'Dark Modern',
+	'Default Light Modern': 'Light Modern',
+	'Default Dark+': 'Dark+',
+	'Default Light+': 'Light+',
+	'Experimental Dark': 'Dark 2026',
+	'Experimental Light': 'Light 2026',
+	'VS Code Dark': 'Dark 2026',
+	'VS Code Light': 'Light 2026',
+};
+
 const IMAGE_MIME_TYPES: Record<string, string> = {
 	'.apng': 'image/apng',
 	'.avif': 'image/avif',
@@ -330,7 +603,7 @@ async function renderPreviewDocument(
 		token
 	);
 	const rewrittenHtml = await rewriteRemoteAssetUrls(htmlWithImages);
-	return injectMermaidSupport(rewrittenHtml, document.uri);
+	return injectMermaidSupport(injectPreviewThemeStyles(rewrittenHtml), document.uri);
 }
 
 async function tryRenderWithPreviewProvider(
@@ -393,6 +666,8 @@ function buildExportDocument(resourceUri: vscode.Uri, bodyHtml: string): string 
 	const bodyClasses = [
 		'vscode-body',
 		themeId,
+		// VS Code keeps the legacy class on high contrast light for backwards compatibility.
+		themeId === 'vscode-high-contrast-light' ? 'vscode-high-contrast' : '',
 		settings.scrollBeyondLastLine ? 'scrollBeyondLastLine' : '',
 		settings.wordWrap ? 'wordWrap' : '',
 		settings.markEditorSelection ? 'showEditorSelection' : '',
@@ -1024,6 +1299,11 @@ export type WslAssetRewriteOptions = {
 	windowsExtensionsRoot?: string;
 	assetExists?: (windowsPath: string) => boolean;
 	readAsset?: (assetPath: string) => Buffer | undefined;
+	/**
+	 * Whether native paths of this machine can be opened by the browser. Defaults to `true` unless
+	 * the export runs in a remote (WSL/SSH) window, where the browser lives on another machine.
+	 */
+	allowNativeFileUrls?: boolean;
 };
 
 /**
@@ -1035,6 +1315,7 @@ export type WslAssetRewriteOptions = {
 export function rewriteWslAssetUrls(html: string, options: WslAssetRewriteOptions = {}): string {
 	const assetExists = options.assetExists ?? ((windowsPath: string) => fs.existsSync(windowsPath));
 	const readAsset = options.readAsset ?? readFileIfExists;
+	const allowNativeFileUrls = options.allowNativeFileUrls ?? isNativeFileUrlUsable();
 	const inlineStyles: string[] = [];
 
 	let result = html.replace(HTML_LINK_TAG, (tag: string, indent: string) => {
@@ -1042,7 +1323,12 @@ export function rewriteWslAssetUrls(html: string, options: WslAssetRewriteOption
 		if (!href) {
 			return tag;
 		}
-		const windowsFileUrl = mapWslAssetUrl(href, options.windowsExtensionsRoot, assetExists);
+		const windowsFileUrl = mapWslAssetUrl(
+			href,
+			options.windowsExtensionsRoot,
+			assetExists,
+			allowNativeFileUrls
+		);
 		if (windowsFileUrl) {
 			return setHtmlAttribute(tag, 'href', windowsFileUrl);
 		}
@@ -1057,7 +1343,12 @@ export function rewriteWslAssetUrls(html: string, options: WslAssetRewriteOption
 	result = result.replace(
 		HTML_URL_ATTRIBUTE,
 		(match: string, prefix: string, url: string, suffix: string) => {
-			const windowsFileUrl = mapWslAssetUrl(url, options.windowsExtensionsRoot, assetExists);
+			const windowsFileUrl = mapWslAssetUrl(
+				url,
+				options.windowsExtensionsRoot,
+				assetExists,
+				allowNativeFileUrls
+			);
 			return windowsFileUrl ? `${prefix}${escapeHtmlAttribute(windowsFileUrl)}${suffix}` : match;
 		}
 	);
@@ -1074,7 +1365,8 @@ export function rewriteWslAssetUrls(html: string, options: WslAssetRewriteOption
 function mapWslAssetUrl(
 	url: string,
 	windowsExtensionsRoot: string | undefined,
-	assetExists: (windowsPath: string) => boolean
+	assetExists: (windowsPath: string) => boolean,
+	allowNativeFileUrls: boolean
 ): string | undefined {
 	const wslPath = getWslPathFromUrl(url);
 	if (!wslPath) {
@@ -1092,13 +1384,13 @@ function mapWslAssetUrl(
 			extensionAsset[2]
 		);
 		if (assetExists(windowsPath)) {
-			const mappedFileUrl = toBrowserFileUrl(windowsPath);
+			const mappedFileUrl = toBrowserFileUrl(windowsPath, allowNativeFileUrls);
 			if (mappedFileUrl) {
 				return mappedFileUrl;
 			}
 		}
 	}
-	return getNativeBrowserFileUrl(wslPath);
+	return getNativeBrowserFileUrl(wslPath, allowNativeFileUrls);
 }
 
 function joinExtensionAssetPath(
@@ -1110,14 +1402,23 @@ function joinExtensionAssetPath(
 	return join(extensionsRoot, extensionName, assetPath);
 }
 
-function toBrowserFileUrl(filePath: string): string | undefined {
+function toBrowserFileUrl(filePath: string, allowNativeFileUrls: boolean): string | undefined {
 	const mountedFileUrl = getWindowsFileUrlFromWslPath(filePath);
 	if (mountedFileUrl) {
 		return mountedFileUrl;
 	}
-	return /^[a-z]:[\\/]/i.test(filePath) || filePath.startsWith('\\\\')
-		? pathToFileURL(filePath).toString()
-		: undefined;
+	if (/^[a-z]:[\\/]/i.test(filePath) || filePath.startsWith('\\\\')) {
+		return pathToFileURL(filePath).toString();
+	}
+	return getNativeBrowserFileUrl(filePath, allowNativeFileUrls);
+}
+
+/**
+ * Whether a browser on this machine can open a native path of this machine. A remote window renders
+ * on the client, so the extension host paths are meaningless there.
+ */
+function isNativeFileUrlUsable(): boolean {
+	return !isWslRemote() && process.platform !== 'win32';
 }
 
 /**
@@ -1125,11 +1426,14 @@ function toBrowserFileUrl(filePath: string): string | undefined {
  * their URLs stay untouched instead of being inlined. Remote server paths are intentionally not
  * resolved here: a browser on the host cannot open them.
  */
-function getNativeBrowserFileUrl(filePath: string): string | undefined {
-	if (isWslRemote() || process.platform === 'win32') {
+function getNativeBrowserFileUrl(
+	filePath: string,
+	allowNativeFileUrls: boolean
+): string | undefined {
+	if (!allowNativeFileUrls || !path.isAbsolute(filePath)) {
 		return undefined;
 	}
-	return path.isAbsolute(filePath) ? pathToFileURL(filePath).toString() : undefined;
+	return pathToFileURL(filePath).toString();
 }
 
 function getWslPathFromUrl(url: string): string | undefined {
@@ -1237,26 +1541,19 @@ function isUriString(value: string): boolean {
  * @returns {string} The string identifier of the current color theme type
  */
 function getColorTheme(): string {
-	const colorThemeKind = vscode.window.activeColorTheme.kind;
-	let themeId: string;
+	const kind =
+		resolveConfiguredColorTheme()?.kind ?? getThemeColorKind(vscode.window.activeColorTheme.kind);
 
-	switch (colorThemeKind) {
-		case vscode.ColorThemeKind.Dark:
-			themeId = 'vscode-dark';
-			break;
-		case vscode.ColorThemeKind.Light:
-			themeId = 'vscode-light';
-			break;
-		case vscode.ColorThemeKind.HighContrast:
-			themeId = 'vscode-high-contrast';
-			break;
-		case vscode.ColorThemeKind.HighContrastLight:
-			themeId = 'vscode-high-contrast-light';
-			break;
+	switch (kind) {
+		case 'light':
+			return 'vscode-light';
+		case 'hcDark':
+			return 'vscode-high-contrast';
+		case 'hcLight':
+			return 'vscode-high-contrast-light';
 		default:
-			themeId = 'vscode-dark'; // fallback
+			return 'vscode-dark';
 	}
-	return themeId;
 }
 
 /**
@@ -1266,18 +1563,240 @@ function getColorTheme(): string {
  */
 function appendThemeClass(html: string): string {
 	const themeId = getColorTheme();
+	const legacyThemeId = themeId === 'vscode-high-contrast-light' ? 'vscode-high-contrast' : undefined;
 	return html.replace(
 		/<body([^>]*)class=["']([^"']*)["']/i,
 		(_match, before, classValue) => {
 			// Avoid duplicate themeId
 			const classes = classValue.split(/\s+/);
-			if (!classes.includes(themeId)) {
-				classes.push(themeId);
+			for (const className of [themeId, legacyThemeId]) {
+				if (className !== undefined && !classes.includes(className)) {
+					classes.push(className);
+				}
 			}
 			return `<body${before}class="${classes.join(' ')}"`;
 		}
 	);
 }
+
+/**
+ * Injects the webview base layer plus the `--vscode-*` theme variables that VS Code normally hands
+ * to a webview document. Without them the preview stylesheets fall back to hard coded values and
+ * the exported page does not match the built-in preview.
+ */
+export function injectPreviewThemeStyles(html: string): string {
+	const styleBlock = getPreviewThemeStyleBlock();
+	const headEndIndex = html.toLowerCase().indexOf('</head>');
+	if (headEndIndex < 0) {
+		return `${styleBlock}\n${html}`;
+	}
+	return `${html.slice(0, headEndIndex)}${styleBlock}\n${html.slice(headEndIndex)}`;
+}
+
+function getPreviewThemeStyleBlock(): string {
+	return [
+		`\t<style id="_defaultStyles">\n${WEBVIEW_DEFAULT_STYLES}\n\t</style>`,
+		`\t<style id="vscode-theme-colors">\n${getPreviewThemeColorDeclarations()}\n\t</style>`,
+		`\t<style id="markdown-preview-export-styles">\n${EXPORT_DOCUMENT_STYLES}\n\t</style>`,
+	].join('\n');
+}
+
+export function getPreviewThemeColorDeclarations(): string {
+	const theme = resolveConfiguredColorTheme();
+	if (theme === undefined && getConfiguredColorThemeName() !== undefined) {
+		console.warn(
+			`Unable to locate the "${getConfiguredColorThemeName()}" color theme; falling back to the default preview colors.`
+		);
+	}
+
+	const declarations: string[] = [];
+	for (const [id, value] of Object.entries(getPreviewThemeColors(theme))) {
+		declarations.push(`--vscode-${id.replace(/\./g, '-')}: ${value};`);
+	}
+
+	const editorConfig = vscode.workspace.getConfiguration('editor');
+	declarations.push(`--vscode-font-family: ${getWebviewFontFamily()};`);
+	declarations.push('--vscode-font-weight: normal;');
+	declarations.push('--vscode-font-size: 13px;');
+	declarations.push(
+		`--vscode-editor-font-family: ${toCssValue(String(editorConfig.get('fontFamily', 'monospace')))};`
+	);
+	declarations.push(
+		`--vscode-editor-font-weight: ${toCssValue(String(editorConfig.get('fontWeight', 'normal')))};`
+	);
+	declarations.push(`--vscode-editor-font-size: ${Number(editorConfig.get('fontSize', 14)) || 14}px;`);
+
+	const underlineLinks = vscode.workspace
+		.getConfiguration('accessibility')
+		.get<boolean>('underlineLinks', false);
+	declarations.push(`--text-link-decoration: ${underlineLinks ? 'underline' : 'none'};`);
+
+	return `:root {\n\t\t${declarations.join('\n\t\t')}\n\t}`;
+}
+
+function getPreviewThemeColors(theme: ResolvedColorTheme | undefined): Record<string, string> {
+	const kind = theme?.kind ?? getThemeColorKind(vscode.window.activeColorTheme.kind);
+	const colors: Record<string, string> = {};
+	for (const [id, defaults] of Object.entries(THEME_COLOR_DEFAULTS)) {
+		const value = defaults[kind];
+		if (value) {
+			colors[id] = value;
+		}
+	}
+
+	if (theme === undefined) {
+		return colors;
+	}
+
+	for (const [id, value] of Object.entries(readColorThemeColors(theme.file))) {
+		colors[id] = toCssValue(value);
+	}
+	return colors;
+}
+
+function getThemeColorKind(kind: vscode.ColorThemeKind): ThemeColorKind {
+	switch (kind) {
+		case vscode.ColorThemeKind.Light:
+			return 'light';
+		case vscode.ColorThemeKind.HighContrast:
+			return 'hcDark';
+		case vscode.ColorThemeKind.HighContrastLight:
+			return 'hcLight';
+		default:
+			return 'dark';
+	}
+}
+
+/**
+ * The webview shell derives the UI font from the platform instead of a setting.
+ */
+function getWebviewFontFamily(): string {
+	switch (process.platform) {
+		case 'win32':
+			return '"Segoe WPC", "Segoe UI", sans-serif';
+		case 'darwin':
+			return '-apple-system, BlinkMacSystemFont, sans-serif';
+		default:
+			return 'system-ui, "Ubuntu", "Droid Sans", sans-serif';
+	}
+}
+
+function toCssValue(value: string): string {
+	return value.replace(/[;{}<>]/g, '');
+}
+
+function getConfiguredColorThemeName(): string | undefined {
+	const value = vscode.workspace.getConfiguration('workbench').get<string>('colorTheme');
+	if (typeof value !== 'string' || value.length === 0) {
+		return undefined;
+	}
+	return LEGACY_COLOR_THEME_NAMES[value] ?? value;
+}
+
+/**
+ * Resolves the configured color theme to the file that defines it. The contribution's `uiTheme`
+ * decides the kind the workbench uses, which is more reliable than `activeColorTheme` because the
+ * latter can lag behind a theme change.
+ */
+function resolveConfiguredColorTheme(): ResolvedColorTheme | undefined {
+	const themeName = getConfiguredColorThemeName();
+	if (themeName === undefined) {
+		return undefined;
+	}
+	for (const extension of vscode.extensions.all) {
+		const themes = extension.packageJSON?.contributes?.themes;
+		if (!Array.isArray(themes)) {
+			continue;
+		}
+		for (const theme of themes as ColorThemeContribution[]) {
+			if (typeof theme?.path !== 'string' || !isMatchingColorTheme(theme, themeName)) {
+				continue;
+			}
+			try {
+				return {
+					file: vscode.Uri.joinPath(extension.extensionUri, theme.path).fsPath,
+					kind: getThemeKindFromUiTheme(theme.uiTheme),
+				};
+			} catch (error) {
+				console.warn(`Unable to resolve the "${themeName}" color theme file`, error);
+			}
+		}
+	}
+	return undefined;
+}
+
+function getThemeKindFromUiTheme(uiTheme: string | undefined): ThemeColorKind | undefined {
+	switch (uiTheme) {
+		case 'vs':
+			return 'light';
+		case 'vs-dark':
+			return 'dark';
+		case 'hc-black':
+			return 'hcDark';
+		case 'hc-light':
+			return 'hcLight';
+		default:
+			return undefined;
+	}
+}
+
+function isMatchingColorTheme(theme: ColorThemeContribution, themeName: string): boolean {
+	if (theme.id === themeName || theme.label === themeName) {
+		return true;
+	}
+	const fileName = path.posix.basename(theme.path ?? '');
+	return fileName === themeName || fileName.replace(/\.[^.]+$/, '') === themeName;
+}
+
+/**
+ * Reads the colors a color theme contributes, following its `include` chain. A `null` entry removes
+ * a color inherited from the included theme so the registry default applies again.
+ */
+function readColorThemeColors(
+	themeFile: string,
+	visited: Set<string> = new Set()
+): Record<string, string> {
+	if (visited.has(themeFile)) {
+		return {};
+	}
+	visited.add(themeFile);
+
+	let theme: { include?: unknown; colors?: Record<string, unknown> };
+	try {
+		theme = JSON.parse(fs.readFileSync(themeFile, 'utf8'));
+	} catch (error) {
+		console.warn(`Unable to read the color theme file ${themeFile}`, error);
+		return {};
+	}
+
+	const colors: Record<string, string> =
+		typeof theme.include === 'string'
+			? readColorThemeColors(path.resolve(path.dirname(themeFile), theme.include), visited)
+			: {};
+
+	if (theme.colors && typeof theme.colors === 'object') {
+		for (const [id, value] of Object.entries(theme.colors)) {
+			if (typeof value === 'string' && value.length > 0) {
+				colors[id] = value;
+			} else {
+				delete colors[id];
+			}
+		}
+	}
+	return colors;
+}
+
+type ColorThemeContribution = {
+	id?: string;
+	label?: string;
+	uiTheme?: string;
+	path?: string;
+};
+
+type ResolvedColorTheme = {
+	file: string;
+	kind: ThemeColorKind | undefined;
+};
 
 type ActiveExport = {
 	cancellation: vscode.CancellationTokenSource;

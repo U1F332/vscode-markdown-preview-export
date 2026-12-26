@@ -10,9 +10,11 @@ import {
 	getBesideMarkdownOutputUri,
 	getMarkdownPreviewStyleLinks,
 	getPreviewAssetExtensionsRoot,
+	getPreviewThemeColorDeclarations,
 	getWindowsFileUrlFromWslPath,
 	getWindowsOpenFileCommand,
 	injectMermaidSupport,
+	injectPreviewThemeStyles,
 	restoreOriginalImageSources,
 	rewriteImageSources,
 	rewriteWslAssetUrls,
@@ -218,6 +220,7 @@ suite('Extension Test Suite', function () {
 		].join('\n');
 
 		const rewritten = rewriteWslAssetUrls(html, {
+			allowNativeFileUrls: false,
 			readAsset: (assetPath) =>
 				assetPath.endsWith('.css')
 					? Buffer.from('@font-face{src:url(fonts/KaTeX_Main-Regular.woff2) format("woff2");}')
@@ -294,7 +297,10 @@ suite('Extension Test Suite', function () {
 		assert.strictEqual(await injectMermaidSupport(html, vscode.Uri.file('/docs/readme.md')), html);
 	});
 
-	test('Inlines a classic Mermaid renderer for exported diagrams', async () => {
+	test('Inlines a classic Mermaid renderer for exported diagrams', async function () {
+		// Reading the multi-megabyte bundle can be slow the first time it is pulled from disk.
+		this.timeout(60000);
+
 		const html = [
 			'<html>',
 			'<body>',
@@ -330,5 +336,37 @@ suite('Extension Test Suite', function () {
 		// never re-register the command (which used to throw "command already exists").
 		await vscode.commands.executeCommand('markdown.cancelPreviewExport');
 		await vscode.commands.executeCommand('markdown.cancelPreviewExport');
+	});
+
+	test('Injects the webview base layer and the theme variables before </head>', () => {
+		const html = '<html><head><meta charset="utf-8"></head><body></body></html>';
+
+		const injected = injectPreviewThemeStyles(html);
+
+		assert.ok(injected.includes('<style id="_defaultStyles">'));
+		assert.ok(injected.includes('@layer vscode-default'));
+		assert.ok(injected.includes('--vscode-editor-foreground'));
+		assert.ok(injected.indexOf('<style') < injected.indexOf('</head>'));
+		assert.ok(injected.includes('<body></body>'));
+	});
+
+	test('Defines every theme variable the preview stylesheets rely on', () => {
+		const declarations = getPreviewThemeColorDeclarations();
+
+		for (const variable of [
+			'--vscode-editor-foreground',
+			'--vscode-editor-background',
+			'--vscode-editor-font-family',
+			'--vscode-textCodeBlock-background',
+			'--vscode-textLink-foreground',
+			'--vscode-textPreformat-foreground',
+			'--vscode-textBlockQuote-background',
+			'--vscode-widget-border',
+			'--vscode-scrollbarSlider-background',
+			'--vscode-font-family',
+			'--text-link-decoration',
+		]) {
+			assert.ok(declarations.includes(`${variable}: `), `expected ${variable} to be declared`);
+		}
 	});
 });

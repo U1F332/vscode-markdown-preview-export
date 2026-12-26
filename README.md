@@ -54,11 +54,29 @@ The built-in Markdown preview renders Mermaid diagrams with an ES module graph, 
 
 The renderer honors the built-in `markdown-mermaid` settings: `lightModeTheme`/`darkModeTheme` are used for the diagram theme (the webview-only `vscode` theme falls back to Mermaid's `default` or `dark` theme), and `maxTextSize` limits how large a diagram may be. No other Markdown extension is required or invoked.
 
+## Theme fidelity
+
+The built-in preview is a webview, and the look you see there comes from VS Code's webview shell rather than from the Markdown extension: a base stylesheet (`@layer vscode-default`) plus the full `--vscode-*` custom property set, both generated from your active color theme at runtime. A plain HTML export has neither, which is why exported pages used to drift from the preview (wrong link color, missing code block and blockquote backgrounds, wrong light/dark polarity).
+
+The export now reproduces both layers, right before `</head>`:
+
+- `<style id="_defaultStyles">` — the same `@layer vscode-default` base rules the webview injects, so the preview stylesheets keep overriding them in exactly the same order as in VS Code.
+- `<style id="vscode-theme-colors">` — every `--vscode-*` variable the preview stylesheets read, resolved the way VS Code resolves them: the active color theme contribution (`colors` in its JSON, following `include` chains) on top of the same per-kind defaults VS Code uses for colors a theme leaves undefined. The editor font family, weight and size, plus `accessibility.underlineLinks`, are included too.
+- `<style id="markdown-preview-export-styles">` — the document background, so the page is not transparent over the browser's default.
+
+Theme polarity is derived from the theme contribution's `uiTheme` (`vs`, `vs-dark`, `hc-black`, `hc-light`) instead of `window.activeColorTheme`, which lags behind when a theme was just switched or no window is focused. Legacy theme ids (`Default Dark Modern`, `Default Dark+`, `VS Code Dark`, …) are mapped to their current names. The body ends up with `vscode-light`, `vscode-dark`, `vscode-high-contrast` or `vscode-high-contrast-light` (high contrast light also keeps the legacy `vscode-high-contrast` class), which is what the bundled stylesheets key off.
+
+`markdown.preview.fontFamily`, `markdown.preview.fontSize`, `markdown.preview.lineHeight` and `markdown.styles` are honored as well, so custom preview styling carries over to the export.
+
 ## How it works
 
 The extension hooks into the Markdown preview rendering process, captures the fully rendered HTML (including styles and theme), and writes it to a file. It primarily uses VS Code's public `markdown.api.render` API to render the document, with an automatic fallback to a legacy private API for older VS Code builds. Because the fallback path relies on VS Code internals, it could break in future releases.
 
 ## Release Notes
+
+### Unreleased
+- Exported HTML now matches the built-in preview: the export injects the webview base stylesheet (`_defaultStyles`) and the complete `--vscode-*` theme variable set, resolved from the active color theme (including `include` chains and VS Code's own defaults for colors a theme does not define).
+- Light, dark and both high contrast themes are detected from the theme's `uiTheme` instead of the lagging `window.activeColorTheme`, and legacy theme ids are mapped to their current names.
 
 ### 0.0.7
 - Mermaid diagrams now render in exported HTML: the export inlines a self-contained classic Mermaid script (matching the Mermaid version of the built-in preview) because browsers refuse to load the preview's ES module graph from `file://`. The `markdown-mermaid` settings (`lightModeTheme`, `darkModeTheme`, `maxTextSize`) are honored.
