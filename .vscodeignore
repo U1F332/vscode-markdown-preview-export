@@ -4,6 +4,7 @@
 .vscode-test/**
 src/**
 out/test/**
+AGENTS.md
 .gitignore
 package-lock.json
 .yarnrc
