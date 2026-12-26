@@ -35,6 +35,8 @@ No additional requirements or dependencies.
 - `markdownPreviewExport.embedLocalImages`: Embed local images as data URIs in the exported HTML. Remote and existing data URI images are left unchanged. Defaults to `true`.
 - `markdownPreviewExport.outputMode`: Controls how exported HTML files are saved. Use `temp` for the system temporary folder, `besideMarkdown` to save next to the current Markdown file, or `ask` to choose each export location. Defaults to `besideMarkdown`.
 
+There is deliberately no setting for the exported theme: the export always uses the current window's `workbench.colorTheme`, so what you see in the preview is what you get. See [Which theme is exported](#which-theme-is-exported) for how to export in a different theme.
+
 ## Limitations
 
 - Only exports the current preview. If the preview is not open, the command will not work.
@@ -67,6 +69,18 @@ The export now reproduces both layers, right before `</head>`:
 Theme polarity is derived from the theme contribution's `uiTheme` (`vs`, `vs-dark`, `hc-black`, `hc-light`) instead of `window.activeColorTheme`, which lags behind when a theme was just switched or no window is focused. Legacy theme ids (`Default Dark Modern`, `Default Dark+`, `VS Code Dark`, …) are mapped to their current names. The body ends up with `vscode-light`, `vscode-dark`, `vscode-high-contrast` or `vscode-high-contrast-light` (high contrast light also keeps the legacy `vscode-high-contrast` class), which is what the bundled stylesheets key off.
 
 `markdown.preview.fontFamily`, `markdown.preview.fontSize`, `markdown.preview.lineHeight` and `markdown.styles` are honored as well, so custom preview styling carries over to the export.
+
+### Which theme is exported
+
+The export always uses the color theme of the current window, taken from VS Code's own `workbench.colorTheme` setting. There is no `markdownPreviewExport.*` option to pick a different theme, because the whole point of the export is to match the preview you are looking at.
+
+To export the same document in another theme, switch the theme first and export again:
+
+- **Once**: press <kbd>Ctrl</kbd>+<kbd>K</kbd> <kbd>Ctrl</kbd>+<kbd>T</kbd>, pick the theme, export, then switch back.
+- **Reproducibly**: pin the theme for the project in `.vscode/settings.json` with `{ "workbench.colorTheme": "Dark Modern" }`. The export then always uses that theme in this window without touching your global preference.
+- **Several themes**: use one window (or profile) per theme. Changing `workbench.colorTheme` and exporting in the same window is not reliable, because the preview reloads asynchronously while the export is already reading it.
+
+Only installed themes can be resolved. An unknown id falls back to the default preview colors and logs `Unable to locate the "<name>" color theme`; retired ids such as `Default Dark Modern` or `Experimental Dark` are mapped to their current names automatically.
 
 ## How it works
 
