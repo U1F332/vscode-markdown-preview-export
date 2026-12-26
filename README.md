@@ -88,15 +88,11 @@ The extension hooks into the Markdown preview rendering process, captures the fu
 
 ## Release Notes
 
-### Unreleased
+### 0.0.4
 - Exported HTML now matches the built-in preview: the export injects the webview base stylesheet (`_defaultStyles`) and the complete `--vscode-*` theme variable set, resolved from the active color theme (including `include` chains and VS Code's own defaults for colors a theme does not define).
 - Light, dark and both high contrast themes are detected from the theme's `uiTheme` instead of the lagging `window.activeColorTheme`, and legacy theme ids are mapped to their current names.
-
-### 0.0.7
 - Mermaid diagrams now render in exported HTML: the export inlines a self-contained classic Mermaid script (matching the Mermaid version of the built-in preview) because browsers refuse to load the preview's ES module graph from `file://`. The `markdown-mermaid` settings (`lightModeTheme`, `darkModeTheme`, `maxTextSize`) are honored.
 - Fixed `command 'markdown.cancelPreviewExport' already exists` and the stuck `Another export is already in progress.` state: the cancel command is registered once per activation, a new export cancels and awaits the previous one before starting, and cancelling always releases the export slot even if the Markdown renderer ignores the cancellation token.
-
-### 0.0.6
 - Exports now save beside the Markdown source by default (`markdownPreviewExport.outputMode` defaults to `besideMarkdown`).
 - Fixed preview styles for WSL and remote files: built-in preview assets are resolved through the running VS Code installation or the mounted Windows install, and stylesheets are inlined with data-URI fonts when no browser-accessible path exists.
 
